@@ -104,6 +104,12 @@ reading the code. Each one silently ended the client's task while looking like s
 - **The loop guard talks to the model, not the user.** A repeated call is now answered with
   "you already did that, the result will not change"; only a model that still will not move
   on gets the guard's own text, which is what bounds the loop.
+- **Streamed and non-streamed replies now do the same work.** A differential fuzzer
+  (scripts/parity_fuzz.py) feeds every reply both whole and in random chunks. It found a bare
+  call after a tagged call printed as raw JSON on the non-streaming path, marker text and
+  literal <tool_result> inside a bare call's JSON deleted from file content, a fence inside
+  one call's argument hiding every later call, and a dangling fence after fenced calls.
+  Divergence on the fuzz corpus went from ~17% to under 0.5%.
 - Incremental UTF-8 decoding preserves Unicode and DeepSeek DSML markers split across
   network reads. `read1()` avoids waiting for a full buffer before forwarding an SSE event.
 - Multiline SSE data, CRLF boundaries and EOF are handled as complete events. Broken
@@ -219,10 +225,10 @@ must include the rebuilt file (`python3 build_single_file.py`); CI fails them wh
 
 ```bash
 python3 emutools.py                       # dependency-free deployment, no build step
-python3 emutools.py --selftest            # 203 built-in checks, standalone
+python3 emutools.py --selftest            # 206 built-in checks, standalone
 
-python3 -m unittest discover -s tests -v  # 109 regressions, including real sockets
-python3 -m emutools --selftest            # the same 203 checks from the package
+python3 -m unittest discover -s tests -v  # 122 regressions, including real sockets
+python3 -m emutools --selftest            # the same 206 checks from the package
 python3 build_single_file.py              # only needed to refresh it locally
 python3 build_single_file.py --check      # what CI uses to catch a stale file
 ```

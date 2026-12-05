@@ -619,6 +619,51 @@ def _maybe_bare_sentinel(tail: str) -> bool:
 
 
 def strip_vendor_markup(text: str) -> str:
+    """Delete vendor channel markers from visible text, but not from inside a bare
+    call's JSON object: there they are argument data. A file whose content mentions
+    a DSML marker used to be written without it whenever the call followed prose.
+    """
+    if not text or "{" not in text:
+        return _strip_vendor_plain(text)
+    if not ("DSML" in text or "dsml" in text or "<" in text or "\uff5c" in text or "|" in text):
+        return text
+    out: List[str] = []
+    pos = 0
+    for m in _JSON_OBJ_START_RE.finditer(text):
+        start = m.start()
+        if start < pos or not _maybe_bare_call(text[start:]):
+            continue
+        end = json_object_end(text, start)
+        if end < 0:
+            # still being streamed: everything after its start is inside it
+            out.append(_strip_vendor_plain(text[pos:start]))
+            out.append(text[start:])
+            return "".join(out)
+        out.append(_strip_vendor_plain(text[pos:start]))
+        out.append(text[start:end])
+        pos = end
+    if not out:
+        return _strip_vendor_plain(text)
+    out.append(_strip_vendor_plain(text[pos:]))
+    return "".join(out)
+
+
+_JSON_OBJ_START_RE = re.compile(r'\{\s*"')
+
+
+def _open_bare_tail(text: str) -> bool:
+    """True when text ends inside an unclosed object that could be a bare call."""
+    if "{" not in text:
+        return False
+    for m in _JSON_OBJ_START_RE.finditer(text):
+        if _maybe_bare_call(text[m.start():]):
+            end = json_object_end(text, m.start())
+            if end < 0:
+                return True
+    return False
+
+
+def _strip_vendor_plain(text: str) -> str:
     """Delete vendor channel markers from text that is about to be shown to a user.
 
     Applied only to the visible-text channel. `_WRAPPER_RE` alone was not enough:
@@ -657,6 +702,9 @@ def split_vendor_markup(text: str) -> Tuple[str, str, bool]:
     """
     if not text:
         return text, "", False
+    if _open_bare_tail(text):
+        # the tail is inside a bare call still being streamed: data, not markup
+        return strip_vendor_markup(text), "", False
     if _ENDS_WITH_SENTINEL_RE.search(text[-400:]):
         # Keep one pipe: the next chunk may attach the name of the next sentinel to
         # it. A pipe left over at the true end of the message is dropped on flush.
@@ -1697,64 +1745,114 @@ def extract_tool_calls(
         if call:
             return "", [call]
 
-    calls: List[ToolCall] = []
-    out_parts: List[str] = []
+    seq: List[Tuple[str, Any]] = []   # ("t", text) / ("c", call), in reply order
     pos = 0
     ctx_line = context[context.rfind("\n") + 1:]
     spans = literal_spans(ctx_line + text)
 
+    # Tag and result detection run on a copy where every complete bare-call object
+    # is blanked: a '<tool_result>' or '</tool_call>' inside its JSON strings is file
+    # content, and treating it as live used to drop the call and everything after.
+    masked = _mask_bare_objects(text)
+    spans = literal_spans(ctx_line + masked)
     while True:
-        m = _next_live_open(text, pos, spans, ctx_line)
-        result = _next_live_result(text, pos, spans, ctx_line)
+        m = _next_live_open(masked, pos, spans, ctx_line)
+        result = _next_live_result(masked, pos, spans, ctx_line)
+        if salvage and result and (not m or result.start() < m.start()):
+            # '<tool_result>' inside a bare call's JSON string is argument data
+            found = find_bare_call(text[pos:json_end_cover(text, pos, result.start())], tools_by_name,
+                                   context=context + text[:pos])
+            if found and pos + found[0] < result.start() < pos + found[1]:
+                _t(seq, text[pos:pos + found[0]])
+                seq.append(("c", found[2]))
+                masked = masked[:pos] + " " * found[1] + masked[pos + found[1]:]
+                pos += found[1]
+                spans = literal_spans(ctx_line + masked)
+                continue
         if result and (not m or result.start() < m.start()):
             # Everything after a fabricated result depends on a tool that never ran.
-            out_parts.append(text[pos:result.start()])
+            _t(seq, text[pos:result.start()])
             pos = len(text)
             break
         if not m:
-            out_parts.append(text[pos:])
+            _t(seq, text[pos:])
             break
         if salvage:
             # A tag inside a bare call's JSON string is argument data, not syntax.
             found = find_bare_call(text[pos:json_end_cover(text, pos, m.start())], tools_by_name,
                                    context=context + text[:pos])
             if found:
-                out_parts.append(text[pos:pos + found[0]])
-                calls.append(found[2])
+                head = text[pos:pos + found[0]]
+                fenced = _FENCE_OPEN_TAIL_RE.search(context + text[:pos + found[0]]) is not None
+                _t(seq, _clean_trailing_fence(head) if fenced else head)
+                seq.append(("c", found[2]))
                 pos += found[1]
+                if fenced:
+                    close = re.match(r"[ \t]*\n?[ \t]*`{3}[ \t]*(?=\n|\Z)", text[pos:])
+                    if close:
+                        pos += close.end()
                 continue
         tag = m.group(1)
         attrs = _parse_attrs(m.group(2))
         # Self-closing tag with everything in attributes.
         if m.group(0).rstrip().endswith("/>"):
-            out_parts.append(text[pos : m.start()])
+            _t(seq, text[pos : m.start()])
             call = parse_call_body("", attrs, tools_by_name)
             if call:
-                calls.append(call)
+                seq.append(("c", call))
             pos = m.end()
             continue
 
         c_start, c_end = _find_close(text, tag, m.end())
         if c_start < 0:
             # Truncated by a stop sequence or max_tokens: parse what we have.
-            out_parts.append(text[pos : m.start()])
+            _t(seq, text[pos : m.start()])
             call = parse_call_body(text[m.end() :], attrs, tools_by_name)
             if call:
-                calls.append(call)
+                seq.append(("c", call))
             else:
                 # Not a call after all ("models write <tool_call> tags"): keep the prose.
-                out_parts.append(text[m.start():])
+                _t(seq, text[m.start():])
             pos = len(text)
             break
 
-        out_parts.append(text[pos : m.start()])
+        _t(seq, text[pos : m.start()])
         call = parse_call_body(text[m.end() : c_start], attrs, tools_by_name)
         if call:
-            calls.append(call)
+            seq.append(("c", call))
+            # a fence or backtick inside the arguments is data: blank the body so
+            # it cannot open a "code span" that hides every later call
+            masked = masked[:m.start()] + " " * (c_end - m.start()) + masked[c_end:]
+            spans = literal_spans(ctx_line + masked)
         pos = c_end
 
-    visible = strip_vendor_markup("".join(out_parts))
-    visible = strip_hallucinated_results(visible, ctx_line)
+    # Prose between tagged calls is cleaned segment by segment, and a bare call in
+    # it is taken in place. Two bugs lived here: a bare call *after* a tagged call
+    # was printed as raw JSON and never ran (streaming did run it), and a call whose
+    # wrapper only became visible after marker stripping was appended out of order.
+    calls: List[ToolCall] = []
+    vis: List[str] = []
+    for kind, item in seq:
+        if kind == "c":
+            calls.append(item)
+            continue
+        line = ctx_line + "".join(vis)
+        line = line[line.rfind("\n") + 1:]
+        seg = strip_vendor_markup(item)
+        found = []
+        if (salvage and len(seg) < 200000
+                and not (sole and len(seq) == 1 and _sole_bare(seg, tools_by_name))):
+            # calls first, then fabricated-result cleanup on the prose only: a
+            # '<tool_result>' inside a call's JSON string is file content
+            pieces, rest, found = _salvage_line_calls(seg, tools_by_name, context + "".join(vis))
+            if found:
+                seg = "".join(strip_hallucinated_results(_clean_trailing_fence(pc) if fenced else pc, line)
+                              for pc, fenced in pieces) + strip_hallucinated_results(rest, "")
+                calls.extend(found)
+        if not found:
+            seg = strip_hallucinated_results(seg, line)
+        vis.append(seg)
+    visible = "".join(vis)
     if calls:
         visible = _clean_trailing_fence(visible)
 
@@ -1768,25 +1866,65 @@ def extract_tool_calls(
                 calls.append(call)
                 visible = ""
 
-    # Salvage: prose, and *then* a bare JSON call object on its own line.
-    if not calls and salvage and len(visible) < 200000:
-        kept: List[str] = []
-        rest = visible
-        while True:
-            found = find_bare_call(rest, tools_by_name, context=context + "".join(kept))
-            if not found:
-                break
-            start, end, call = found
-            fenced = _FENCE_OPEN_TAIL_RE.search(rest[:start]) is not None
-            kept.append(rest[:start])
-            calls.append(call)
-            rest = rest[end:]
-            if fenced:
-                rest = re.sub(r"\A[ \t]*\n?[ \t]*`{3}[ \t]*(?=\n|\Z)", "", rest)
-        if calls:
-            visible = _clean_trailing_fence("".join(kept)) + rest
-
     return visible.strip(), calls
+
+
+def _mask_bare_objects(text: str) -> str:
+    """Same length as text, with the inside of each complete bare-call object blanked."""
+    if "{" not in text or "<" not in text:
+        return text
+    parts: List[str] = []
+    pos = 0
+    for m in _JSON_OBJ_START_RE.finditer(text):
+        start = m.start()
+        if start < pos or not _maybe_bare_call(text[start:]):
+            continue
+        end = json_object_end(text, start)
+        if end < 0:
+            continue
+        parts.append(text[pos:start + 1])
+        parts.append(" " * (end - start - 2))
+        parts.append("}")
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _t(seq: List[Tuple[str, Any]], text: str) -> None:
+    if text:
+        seq.append(("t", text))
+
+
+def _sole_bare(text: str, tools_by_name: Dict[str, ToolDef]) -> bool:
+    """The whole reply is one bare object: the sole-call rule below owns it."""
+    cand = strip_fences(text)
+    return (cand.startswith("{") and len(cand) < 20000 and json_object_end(cand, 0) == len(cand)
+            and _bare_call_envelope(cand, tools_by_name) is not None)
+
+
+def _salvage_line_calls(
+    text: str, tools_by_name: Dict[str, ToolDef], context: str
+) -> Tuple[List[Tuple[str, bool]], str, List[ToolCall]]:
+    """Every bare call that starts a line in text: (prose pieces, tail, calls).
+
+    Each piece is the prose before one call, flagged when that call sat inside a
+    code fence, so the caller can drop the fence that belonged to the call.
+    """
+    pieces: List[Tuple[str, bool]] = []
+    calls: List[ToolCall] = []
+    rest = text
+    while True:
+        found = find_bare_call(rest, tools_by_name, context=context + "".join(p for p, _ in pieces))
+        if not found:
+            break
+        start, end, call = found
+        fenced = _FENCE_OPEN_TAIL_RE.search(rest[:start]) is not None
+        pieces.append((rest[:start], fenced))
+        calls.append(call)
+        rest = rest[end:]
+        if fenced:
+            rest = re.sub(r"\A[ \t]*\n?[ \t]*`{3}[ \t]*(?=\n|\Z)", "", rest)
+    return pieces, rest, calls
 
 
 # ======================================================================================
@@ -1997,6 +2135,17 @@ class StreamToolParser:
                 continue
 
             m, result, pending = self._live_tags()
+            if self.salvage and (result or pending):
+                # '<tool_result>' inside a bare call's JSON string is data, not a
+                # fabricated result: hold or salvage the object instead
+                r0 = (result or pending).start()
+                for s0 in bare_call_starts(self.buf[:r0], self.at_line_start, self.arg_prefixes):
+                    e0 = json_object_end(self.buf, s0)
+                    if e0 < 0 or e0 > r0:
+                        result = pending = None
+                        if m and s0 < m.start() < (e0 if e0 >= 0 else len(self.buf)):
+                            m = None
+                        break
             if pending and (not m or pending.start() < m.start()) and not result:
                 # Hold everything from an undecided mid-sentence <tool_result> on;
                 # finish() or a later close tag decides.
@@ -2032,7 +2181,9 @@ class StreamToolParser:
                     head = strip_vendor_markup(self.buf[:start])
                     if _FENCE_OPEN_TAIL_RE.search(self.buf[:start]):
                         self.drop_fence_close = True
-                    if not self.saw_any_call and not self.calls:
+                    # The fence around a bare call is the call's own, not only for
+                    # the first call: after an earlier call it leaked as "```json".
+                    if self.drop_fence_close or (not self.saw_any_call and not self.calls):
                         head = _clean_trailing_fence(head)
                     self._emit(out, self._strip_results(head))
                     self.calls.append(call)
