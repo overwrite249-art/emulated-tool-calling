@@ -650,6 +650,67 @@ def strip_vendor_markup(text: str) -> str:
 
 _JSON_OBJ_START_RE = re.compile(r'\{\s*"')
 
+# An opening plural wrapper ('<｜｜DSML｜｜ tool_calls>', '<tool_calls>', '<function_calls>')
+# directly in front of a JSON object. The wrapper is an explicit "this is a call"
+# marker, but once it was stripped the object sat mid-line after any prose
+# ("Done!<tool_calls>{...}") and the line-start rule for bare calls never saw it:
+# the call was printed as raw JSON and never ran. It is now turned into a line break.
+_WRAPPER_OPEN_BEFORE_OBJ_RE = re.compile(
+    r"<\s*" + _VENDOR + r"(?:tool_calls|tool-calls|toolcalls|function_calls|antml:function_calls)"
+    r"(?:\s[^<>]{0,120})?>[ \t]*(?=\{|\Z)",
+    re.IGNORECASE,
+)
+
+
+def break_wrapped_calls(text: str) -> str:
+    """'<tool_calls>{' -> '\n{' outside bare-call JSON, so the object starts a line."""
+    if not text or "<" not in text or "calls" not in text.lower():
+        return text
+    out: List[str] = []
+    pos = 0
+    for m in _JSON_OBJ_START_RE.finditer(text):
+        start = m.start()
+        if start < pos or not _maybe_bare_call(text[start:]):
+            continue
+        end = json_object_end(text, start)
+        out.append(_WRAPPER_OPEN_BEFORE_OBJ_RE.sub("\n", text[pos:start]))
+        if end < 0:
+            out.append(text[start:])
+            return "".join(out)
+        out.append(text[start:end])
+        pos = end
+    out.append(_WRAPPER_OPEN_BEFORE_OBJ_RE.sub("\n", text[pos:]))
+    return "".join(out)
+
+
+def strip_results_outside_calls(text: str, prefix: str = "") -> str:
+    """strip_hallucinated_results that leaves complete bare-call objects alone.
+
+    A sole bare call is only parsed after this cleanup, so a '<tool_result>' inside
+    its JSON string (a file that documents the protocol, say) used to be cut out of
+    the argument and the file was written with that part missing.
+    """
+    if not text or "tool_result" not in text.lower() or "{" not in text:
+        return strip_hallucinated_results(text, prefix)
+    out: List[str] = []
+    pos = 0
+    line = prefix
+    for m in _JSON_OBJ_START_RE.finditer(text):
+        start = m.start()
+        if start < pos or not _maybe_bare_call(text[start:]):
+            continue
+        end = json_object_end(text, start)
+        if end < 0:
+            break
+        head = strip_hallucinated_results(text[pos:start], line)
+        out.append(head)
+        out.append(text[start:end])
+        joined = line + head + text[start:end]
+        line = joined[joined.rfind("\n") + 1:]
+        pos = end
+    out.append(strip_hallucinated_results(text[pos:], line))
+    return "".join(out)
+
 
 def _open_bare_tail(text: str) -> bool:
     """True when text ends inside an unclosed object that could be a bare call."""
@@ -1736,6 +1797,7 @@ def extract_tool_calls(
     """
     if not text:
         return "", []
+    text = break_wrapped_calls(text)
     sole = not context.strip()
     # A bare call must be recognized before scanning its JSON string values.
     candidate = strip_fences(text)
@@ -1850,7 +1912,7 @@ def extract_tool_calls(
                               for pc, fenced in pieces) + strip_hallucinated_results(rest, "")
                 calls.extend(found)
         if not found:
-            seg = strip_hallucinated_results(seg, line)
+            seg = strip_results_outside_calls(seg, line)
         vis.append(seg)
     visible = "".join(vis)
     if calls:
@@ -2103,6 +2165,8 @@ class StreamToolParser:
             return []
         out: List[str] = []
         self.buf += delta
+        if not self.in_call:
+            self.buf = break_wrapped_calls(self.buf)
         # A pipe kept from a closed sentinel is residue as soon as what follows
         # cannot continue a sentinel name; dropping it here covers every branch
         # below, including the one that splits on an opening tool-call tag.
@@ -2332,6 +2396,8 @@ __all__ = [
     "_BARE_NORMALIZED",
     "_maybe_bare_sentinel",
     "strip_vendor_markup",
+    "break_wrapped_calls",
+    "strip_results_outside_calls",
     "looks_like_botched_call",
     "_ENDS_WITH_SENTINEL_RE",
     "split_vendor_markup",

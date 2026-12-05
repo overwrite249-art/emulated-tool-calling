@@ -76,5 +76,37 @@ class BareCallParity(unittest.TestCase):
         self.check(text, "", [("Write", {"file_path": "x", "content": "1"}), ("Read", {"file_path": "y"})])
 
 
+class WrappedCallAfterProse(unittest.TestCase):
+    """A plural wrapper ('<｜｜DSML｜｜ tool_calls>', '<tool_calls>') marks a call even
+    when the model glues it to the end of a sentence. Both paths used to print the
+    JSON as text and never run it, and a '<tool_result>' inside the wrapped call's
+    arguments was cut out of the file content before the call was parsed."""
+
+    def check(self, text, vis, calls):
+        self.assertEqual(whole(text), (vis, calls))
+        for seed in range(12):
+            self.assertEqual(streamed(text, seed), (vis, calls), "seed %d" % seed)
+
+    def test_dsml_call_glued_to_prose_runs(self):
+        text = "Done!<" + DSML + " tool_calls>" + call("Read", file_path="a") + "</" + DSML + " tool_calls>"
+        self.check(text, "Done!", [("Read", {"file_path": "a"})])
+
+    def test_plain_wrapper_glued_to_prose_runs(self):
+        text = "Checking.<tool_calls>" + call("Read", file_path="b") + "</tool_calls>"
+        self.check(text, "Checking.", [("Read", {"file_path": "b"})])
+
+    def test_result_tag_inside_wrapped_sole_call_is_data(self):
+        text = "<" + DSML + " tool_calls>" + call("Write", file_path="x", content="<tool_result>ok</tool_result>") + "</" + DSML + " tool_calls>"
+        self.check(text, "", [("Write", {"file_path": "x", "content": "<tool_result>ok</tool_result>"})])
+
+    def test_result_tag_inside_wrapped_call_after_prose_is_data(self):
+        text = "Saving it.<" + DSML + " tool_calls>" + call("Write", file_path="x", content="a <tool_result>ok</tool_result> b") + "</" + DSML + " tool_calls>"
+        self.check(text, "Saving it.", [("Write", {"file_path": "x", "content": "a <tool_result>ok</tool_result> b"})])
+
+    def test_wrapper_text_inside_arguments_is_untouched(self):
+        text = "<tool_call>" + call("Write", file_path="x", content="emit <tool_calls>{\"a\": 1}") + "</tool_call>"
+        self.check(text, "", [("Write", {"file_path": "x", "content": "emit <tool_calls>{\"a\": 1}"})])
+
+
 if __name__ == "__main__":
     unittest.main()
