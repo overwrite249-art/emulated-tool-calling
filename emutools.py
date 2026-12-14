@@ -600,12 +600,16 @@ def render_tool_result_text(name: str, content: str, is_error: bool, limit: int)
 _FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\s*\n(.*?)\n?\s*```\s*$", re.DOTALL)
 
 
-def strip_fences(text: str) -> str:
+def strip_fences(text: str, *, callable_only: bool = False) -> str:
     s = text.strip()
     for _ in range(3):
         m = _FENCE_RE.match(s)
         if not m:
             break
+        if callable_only:
+            fence = _FENCE_LINE_RE.match(s)
+            if fence and fence.group(2).lower() not in _CALLABLE_FENCE_LANGS:
+                break
         s = m.group(1).strip()
     return s
 
@@ -1322,8 +1326,8 @@ def _coerce_scalar(value: str, ptype: Any) -> Any:
     types = ptype if isinstance(ptype, list) else [ptype]
     types = [str(t).lower() for t in types if t]
     text = value
-    if "string" in types and len(types) == 1:
-        return text
+    if "string" in types:
+        return text  # already valid: don't turn IDs like "001" into 1
     stripped = text.strip()
     if "boolean" in types:
         if stripped.lower() in ("true", "yes", "1"):
@@ -1379,6 +1383,23 @@ def coerce_args(args: Dict[str, Any], schema: Optional[Dict[str, Any]]) -> Dict[
             if "string" in lowered and not {"number", "integer"} & set(lowered):
                 out[key] = str(val)
     return out
+
+
+def _pattern_schemas(schema: Dict[str, Any], key: str) -> Iterator[Any]:
+    patterns = schema.get("patternProperties")
+    if isinstance(patterns, dict):
+        for pattern, subschema in patterns.items():
+            try:
+                if isinstance(pattern, str) and re.search(pattern, key):
+                    yield subschema
+            except re.error:
+                continue
+
+
+def _declares(schema: Dict[str, Any], key: str) -> bool:
+    props = schema.get("properties")
+    return ((isinstance(props, dict) and key in props)
+            or any(True for _ in _pattern_schemas(schema, key)))
 
 
 def validate_args(args: Dict[str, Any], schema: Optional[Dict[str, Any]]) -> List[str]:
@@ -1444,19 +1465,13 @@ def validate_args(args: Dict[str, Any], schema: Optional[Dict[str, Any]]) -> Lis
                 errors.extend(path + " missing required parameter %r" % k for k in required if isinstance(k, str) and k not in value)
             props = spec.get("properties", {})
             props = props if isinstance(props, dict) else {}
-            patterns = spec.get("patternProperties", {})
-            patterns = patterns if isinstance(patterns, dict) else {}
             for key, item in value.items():
                 matched = key in props
                 if matched:
                     errors.extend(check(item, props[key], path + "." + key, depth + 1))
-                for pattern, sub in patterns.items():
-                    try:
-                        if re.search(pattern, key):
-                            matched = True
-                            errors.extend(check(item, sub, path + "." + key, depth + 1))
-                    except re.error:
-                        pass
+                for sub in _pattern_schemas(spec, key):
+                    matched = True
+                    errors.extend(check(item, sub, path + "." + key, depth + 1))
                 if not matched:
                     errors.extend(check(item, spec.get("additionalProperties", True), path + "." + key, depth + 1))
         if isinstance(value, list):
@@ -1506,11 +1521,10 @@ def unwrap_call_envelope(args: Dict[str, Any], schema: Optional[Dict[str, Any]])
     own schema does not declare those names, so a tool that really takes an `input`
     or `name` parameter is never rewritten.
     """
-    properties = (schema or {}).get("properties") or {}
     for _ in range(3):
         if not isinstance(args, dict) or not args:
             return args
-        if any(key in properties for key in args):
+        if any(_declares(schema or {}, key) for key in args):
             return args
         if set(args) - set(_ENVELOPE_NAME_KEYS) - set(_ENVELOPE_ARG_KEYS):
             return args
@@ -1619,7 +1633,7 @@ def repair_args(
         return args, False
     out = dict(out)
 
-    strays = [key for key in out if key not in props]
+    strays = [key for key in out if not _declares(schema, key)]
     for key in list(strays):
         target = _rename_target(key, props, out)
         if target is None:
@@ -1696,7 +1710,7 @@ def _fence_backoff(text: str, start: int) -> int:
 _BARE_CALL_KEYS = _ENVELOPE_NAME_KEYS + ("function",)
 # '{"type": "function", "function": {...}}' is the OpenAI shape, which a model that
 # has seen that schema writes even when asked for the text protocol.
-_BARE_CALL_HINT_KEYS = _BARE_CALL_KEYS + ("type",)
+_BARE_CALL_HINT_KEYS = _BARE_CALL_KEYS + _ENVELOPE_ARG_KEYS + ("type", "id", "index")
 _BARE_CALL_PREFIXES = tuple('{"%s"' % key for key in _BARE_CALL_HINT_KEYS)
 
 
@@ -1809,10 +1823,8 @@ def _bare_call_envelope(
 ) -> Optional[ToolCall]:
     """Parse `text` as a bare call envelope, registered tool or not.
 
-    `whole` says the object is the entire reply. A nameless argument object, or an
-    envelope naming something that is not remotely a tool, only counts then: in the
-    middle of prose it is far more likely an example (`{"name": "Widget", ...}`) or
-    quoted data than a call.
+    Nameless or unknown calls need the entire reply or a trailing, unfenced
+    candidate. In the middle of prose such an object is more likely an example.
     """
     parsed, _repaired = loads_tolerant(text)
     if not isinstance(parsed, dict):
@@ -1833,7 +1845,7 @@ def _bare_call_envelope(
         return None
     if set(parsed) - _ENVELOPE_ONLY_KEYS:
         return None
-    if not whole and not _plausible_tool_name(name, tools_by_name):
+    if not whole and not allow_implied and not _plausible_tool_name(name, tools_by_name):
         return None
     args = None
     for source in (parsed, inner_fn):
@@ -1883,6 +1895,7 @@ def find_bare_call(
     at_line_start: bool = True,
     extra: Optional[Tuple[str, ...]] = None,
     context: str = "",
+    final: bool = True,
 ) -> Optional[Tuple[int, int, ToolCall]]:
     """Find the first line-leading bare JSON call. Returns (start, end, call).
 
@@ -1892,20 +1905,24 @@ def find_bare_call(
     if extra is None:
         extra = argument_key_prefixes(tools_by_name)
     off = len(context)
-    full = context + text
-    spans = literal_spans(full)
+    # Most streaming pieces are plain text. Only scan the preceding context
+    # when there is an actual JSON candidate to classify.
+    spans = None
     for start in bare_call_starts(text, at_line_start, extra):
         end = json_object_end(text, start)
         if end < 0:
             # Everything after an unclosed object is inside it; scanning on would
             # be quadratic on '{"name"\n' * 4000.
             return None
+        if spans is None:
+            full = context + text
+            spans = literal_spans(full)
         if _in_spans(spans, off + start):
             continue  # inside a code block the model is showing
-        if _open_depth(text[:start]) > 0:
+        if _open_depth(full[:off + start]) > 0:
             continue  # nested inside an enclosing array/object: data, not a call
         fenced = _FENCE_OPEN_TAIL_RE.search(full[:off + start]) is not None
-        trailing = not re.sub(r"\A\s*`{3}[ \t]*", "", text[end:]).strip()
+        trailing = final and not re.sub(r"\A\s*`{3}[ \t]*", "", text[end:]).strip()
         whole = trailing and not full[:_fence_backoff(full, off + start)].strip()
         # A nameless argument object only counts when it ends the reply unfenced
         # ("Let me inspect it.\n{...}"); a fenced or mid-text one is shown data.
@@ -1914,6 +1931,59 @@ def find_bare_call(
         if call is not None:
             return start, end, call
     return None
+
+
+_PARTIAL_ENVELOPE = re.compile(
+    r'^\{\s*"name"\s*:\s*"[^"\n]{1,128}"\s*,\s*"arguments"\s*:')
+
+
+def _broken_bare_tail(text: str, context: str, at_line_start: bool = True) -> Optional[int]:
+    """Start of a trailing broken call envelope, excluding examples and nested data.
+
+    Only the explicit name + arguments protocol is unambiguous enough to reject.
+    A cut-off object is never repaired into an executable call at end of stream.
+    """
+    if '"arguments"' not in text or len(text) >= 200000:
+        return None
+    for start in bare_call_starts(text, at_line_start):
+        end = json_object_end(text, start)
+        if end >= 0 and text[end:].strip():
+            continue
+        raw = text[start:]
+        if end < 0:
+            if not _PARTIAL_ENVELOPE.match(raw):
+                return None
+        else:
+            obj, _ = loads_tolerant(raw)
+            if not isinstance(obj, dict) or set(obj) - _ENVELOPE_ONLY_KEYS:
+                continue
+            fn = obj["function"] if isinstance(obj.get("function"), dict) else obj
+            if not isinstance(fn.get("name"), str) or "arguments" not in fn:
+                continue
+            args = fn["arguments"]
+            if isinstance(args, str):
+                args, _ = loads_tolerant(args)
+            if isinstance(args, dict):
+                continue
+        prefix = context + text[:start]
+        if (_open_depth(prefix) or _FENCE_OPEN_TAIL_RE.search(prefix)
+                or _in_spans(literal_spans(prefix + raw), len(prefix))):
+            return None
+        return start
+    return None
+
+
+def _resolve_name(name: str, tools_by_name: Dict[str, ToolDef]) -> str:
+    if name in tools_by_name:
+        return name
+    matches = [k for k in tools_by_name if k.lower() == name.lower()]
+    if not matches:
+        stripped = re.sub(r"[^A-Za-z0-9_]", "", name).lower()
+        if stripped:
+            matches = [k for k in tools_by_name
+                       if re.sub(r"[^A-Za-z0-9_]", "", k).lower() == stripped]
+    # Never choose arbitrarily between two registered names.
+    return matches[0] if len(matches) == 1 else name
 
 
 def _build_call(
@@ -1925,16 +1995,7 @@ def _build_call(
 ) -> Optional[ToolCall]:
     if not name:
         return None
-    resolved = name
-    if resolved not in tools_by_name:
-        lowered = {k.lower(): k for k in tools_by_name}
-        if resolved.lower() in lowered:
-            resolved = lowered[resolved.lower()]
-        else:
-            stripped = re.sub(r"[^A-Za-z0-9_]", "", resolved).lower()
-            alt = {re.sub(r"[^A-Za-z0-9_]", "", k).lower(): k for k in tools_by_name}
-            if stripped in alt:
-                resolved = alt[stripped]
+    resolved = _resolve_name(name, tools_by_name)
     if not isinstance(args, dict):
         args = {} if args is None else {"value": args}
     tdef = tools_by_name.get(resolved)
@@ -1996,51 +2057,61 @@ def parse_call_body(
                 break
         if not pname and isinstance(parsed.get("function"), dict):
             pname = safe_str(parsed["function"].get("name"))
-        pargs: Any = None
-        for key in ("arguments", "input", "parameters", "args", "parameter_values"):
-            if key in parsed:
-                pargs = parsed[key]
-                break
-        if pargs is None and isinstance(parsed.get("function"), dict):
-            pargs = parsed["function"].get("arguments")
-        if isinstance(pargs, str):
-            reparsed, rep2 = loads_tolerant(pargs)
-            if isinstance(reparsed, dict):
-                pargs = reparsed
-                repaired = repaired or rep2
-            else:
-                pargs = {"value": pargs}
-        if pargs is None and name:
-            # The tag already names the tool: the body is the argument object itself.
+        # An explicitly named tag normally contains the argument object itself.
+        # A real parameter called "name", "input" or "arguments" is data, not a
+        # second routing instruction. Only peel a redundant, unambiguous envelope.
+        if name:
+            name = _resolve_name(name, tools_by_name)
+            tool = tools_by_name.get(name)
+            if ((tool and any(_declares(tool.schema or {}, key) for key in parsed))
+                    or set(parsed) - _ENVELOPE_ONLY_KEYS):
+                return _build_call(name, parsed, raw, repaired, tools_by_name)
+        inner = parsed["function"] if isinstance(parsed.get("function"), dict) else {}
+        keys = _ENVELOPE_ARG_KEYS + ("parameter_values",)
+        sources = [(src, key) for src in (parsed, inner) for key in keys if key in src]
+        if sources:
+            if name and pname and _resolve_name(pname, tools_by_name) != name:
+                return None  # conflicting routing instructions
+            src, key = sources[0]
+            pargs = src[key]
+            if isinstance(pargs, str):
+                reparsed, rep2 = loads_tolerant(pargs)
+                if isinstance(reparsed, dict):
+                    pargs = reparsed
+                    repaired = repaired or rep2
+                elif key == "arguments" or pargs.lstrip().startswith(("{", "[")):
+                    return None  # a broken JSON envelope is not a scalar parameter
+                else:
+                    pargs = {"value": pargs}
+            if not isinstance(pargs, dict):
+                return None
+        elif name:
             pargs = parsed
-            pname = ""
-        if pargs is None:
-            if pname:
-                leftovers = {
-                    k: v
-                    for k, v in parsed.items()
-                    if k
-                    not in (
-                        "name",
-                        "tool",
-                        "tool_name",
-                        "function",
-                        "function_name",
-                        "recipient_name",
-                        "type",
-                        "id",
-                    )
-                }
-                pargs = leftovers
-            else:
-                pargs = {}
-        final_name = pname or name
+        else:
+            metadata = _ENVELOPE_NAME_KEYS + ("function", "recipient_name", "type", "id", "index")
+            pargs = {k: v for k, v in parsed.items() if k not in metadata}
+        final_name = name or pname
         if final_name:
             return _build_call(final_name, pargs, raw, repaired, tools_by_name)
 
     if name and not body.strip():
         return _build_call(name, {}, raw, True, tools_by_name)
     return None
+
+
+@dataclass
+class ParseDiagnostics:
+    """Distinguish broken structured calls from ordinary text mentioning a tag."""
+    malformed: bool = False
+
+
+def _parse_tagged(
+    body: str, attrs: Dict[str, str], tools: Dict[str, ToolDef], diagnostics: ParseDiagnostics,
+) -> Optional[ToolCall]:
+    call = parse_call_body(body, attrs, tools)
+    if not call and (attrs or strip_fences(body).startswith(("{", "["))):
+        diagnostics.malformed = True
+    return call
 
 
 def json_end_cover(text: str, pos: int, at: int) -> int:
@@ -2182,8 +2253,8 @@ def strip_hallucinated_results(text: str, prefix: str = "") -> str:
     return "".join(out)
 
 
-def _clean_trailing_fence(text: str) -> str:
-    if len(re.findall(r"(?m)^[ \t]*`{3}", text)) % 2 == 0:
+def _clean_trailing_fence(text: str, prefix: str = "") -> str:
+    if len(re.findall(r"(?m)^[ \t]*`{3}", prefix + text)) % 2 == 0:
         return text  # every fence is closed: the last one belongs to the prose
     return re.sub(r"(?:^|\n)`{3}[a-zA-Z0-9_+-]*[ \t]*\n?\s*$", "\n", text)
 
@@ -2193,6 +2264,7 @@ def extract_tool_calls(
     tools_by_name: Dict[str, ToolDef],
     salvage: bool = True,
     context: str = "",
+    diagnostics: Optional[ParseDiagnostics] = None,
 ) -> Tuple[str, List[ToolCall]]:
     """Split model output into (visible text, tool calls).
 
@@ -2201,10 +2273,12 @@ def extract_tool_calls(
     """
     if not text:
         return "", []
+    if diagnostics is None:
+        diagnostics = ParseDiagnostics()
     text = break_wrapped_calls(text)
     sole = not context.strip()
     # A bare call must be recognized before scanning its JSON string values.
-    candidate = strip_fences(text)
+    candidate = strip_fences(text, callable_only=True)
     if (salvage and sole and candidate.startswith("{") and len(candidate) < 20000
             and json_object_end(candidate, 0) == len(candidate)):
         call = _bare_call_envelope(candidate, tools_by_name)
@@ -2227,7 +2301,7 @@ def extract_tool_calls(
         if salvage and result and (not m or result.start() < m.start()):
             # '<tool_result>' inside a bare call's JSON string is argument data
             found = find_bare_call(text[pos:json_end_cover(text, pos, result.start())], tools_by_name,
-                                   context=context + text[:pos])
+                                   context=context + text[:pos], final=False)
             if found and pos + found[0] < result.start() < pos + found[1]:
                 _t(seq, text[pos:pos + found[0]])
                 seq.append(("c", found[2]))
@@ -2246,7 +2320,7 @@ def extract_tool_calls(
         if salvage:
             # A tag inside a bare call's JSON string is argument data, not syntax.
             found = find_bare_call(text[pos:json_end_cover(text, pos, m.start())], tools_by_name,
-                                   context=context + text[:pos])
+                                   context=context + text[:pos], final=False)
             if found:
                 head = text[pos:pos + found[0]]
                 fenced = _FENCE_OPEN_TAIL_RE.search(context + text[:pos + found[0]]) is not None
@@ -2263,7 +2337,7 @@ def extract_tool_calls(
         # Self-closing tag with everything in attributes.
         if m.group(0).rstrip().endswith("/>"):
             _t(seq, text[pos : m.start()])
-            call = parse_call_body("", attrs, tools_by_name)
+            call = _parse_tagged("", attrs, tools_by_name, diagnostics)
             if call:
                 seq.append(("c", call))
             pos = m.end()
@@ -2273,18 +2347,20 @@ def extract_tool_calls(
         if c_start < 0:
             # Truncated by a stop sequence or max_tokens: parse what we have.
             _t(seq, text[pos : m.start()])
-            call = parse_call_body(text[m.end() :], attrs, tools_by_name)
+            call = _parse_tagged(text[m.end() :], attrs, tools_by_name, diagnostics)
             if call:
                 seq.append(("c", call))
-            else:
+            elif not diagnostics.malformed:
                 # Not a call after all ("models write <tool_call> tags"): keep the prose.
                 _t(seq, text[m.start():])
             pos = len(text)
             break
 
         _t(seq, text[pos : m.start()])
-        call = parse_call_body(text[m.end() : c_start], attrs, tools_by_name)
-        if call:
+        call = _parse_tagged(text[m.end() : c_start], attrs, tools_by_name, diagnostics)
+        if not call:
+            seq.append(("t", ""))  # the preceding segment was not the end of the reply
+        else:
             seq.append(("c", call))
             # a fence or backtick inside the arguments is data: blank the body so
             # it cannot open a "code span" that hides every later call
@@ -2298,7 +2374,7 @@ def extract_tool_calls(
     # wrapper only became visible after marker stripping was appended out of order.
     calls: List[ToolCall] = []
     vis: List[str] = []
-    for kind, item in seq:
+    for index, (kind, item) in enumerate(seq):
         if kind == "c":
             calls.append(item)
             continue
@@ -2310,7 +2386,8 @@ def extract_tool_calls(
                 and not (sole and len(seq) == 1 and _sole_bare(seg, tools_by_name))):
             # calls first, then fabricated-result cleanup on the prose only: a
             # '<tool_result>' inside a call's JSON string is file content
-            pieces, rest, found = _salvage_line_calls(seg, tools_by_name, context + "".join(vis))
+            pieces, rest, found = _salvage_line_calls(
+                seg, tools_by_name, context + "".join(vis), final=index == len(seq) - 1)
             if found:
                 seg = "".join(strip_hallucinated_results(_clean_trailing_fence(pc) if fenced else pc, line)
                               for pc, fenced in pieces) + strip_hallucinated_results(rest, "")
@@ -2323,14 +2400,21 @@ def extract_tool_calls(
         visible = _clean_trailing_fence(visible)
 
     # Salvage: a bare JSON call object with no tags at all.
-    if not calls and salvage and sole:
-        candidate = strip_fences(visible)
+    if not calls and salvage and sole and not diagnostics.malformed:
+        candidate = strip_fences(visible, callable_only=True)
         if (candidate.startswith("{") and len(candidate) < 20000
                 and json_object_end(candidate, 0) == len(candidate)):
             call = _bare_call_envelope(candidate, tools_by_name)
             if call:
                 calls.append(call)
                 visible = ""
+
+    if (salvage and tools_by_name and seq and seq[-1][0] == "t"
+            and _broken_bare_tail(text, context) is not None):
+        broken = _broken_bare_tail(visible, context)
+        if broken is not None:
+            diagnostics.malformed = True
+            visible = visible[:broken]
 
     return visible.strip(), calls
 
@@ -2363,13 +2447,13 @@ def _t(seq: List[Tuple[str, Any]], text: str) -> None:
 
 def _sole_bare(text: str, tools_by_name: Dict[str, ToolDef]) -> bool:
     """The whole reply is one bare object: the sole-call rule below owns it."""
-    cand = strip_fences(text)
+    cand = strip_fences(text, callable_only=True)
     return (cand.startswith("{") and len(cand) < 20000 and json_object_end(cand, 0) == len(cand)
             and _bare_call_envelope(cand, tools_by_name) is not None)
 
 
 def _salvage_line_calls(
-    text: str, tools_by_name: Dict[str, ToolDef], context: str
+    text: str, tools_by_name: Dict[str, ToolDef], context: str, final: bool = True
 ) -> Tuple[List[Tuple[str, bool]], str, List[ToolCall]]:
     """Every bare call that starts a line in text: (prose pieces, tail, calls).
 
@@ -2380,7 +2464,8 @@ def _salvage_line_calls(
     calls: List[ToolCall] = []
     rest = text
     while True:
-        found = find_bare_call(rest, tools_by_name, context=context + "".join(p for p, _ in pieces))
+        found = find_bare_call(rest, tools_by_name, context=context + "".join(p for p, _ in pieces),
+                               final=final)
         if not found:
             break
         start, end, call = found
@@ -2414,6 +2499,7 @@ class StreamToolParser:
         self.call_attrs: Dict[str, str] = {}
         self.call_buf = ""
         self.calls: List[ToolCall] = []
+        self.diagnostics = ParseDiagnostics()
         self.text_emitted = ""
         # True when the buffer ends in a pipe kept only because a sentinel
         # closed there; it is vendor residue, not content, if nothing follows.
@@ -2462,7 +2548,7 @@ class StreamToolParser:
         raw_result = _RESULT_OPEN_RE.search(self.buf)
         if not m and not raw_result:
             return None, None, None
-        ctx = self.text_emitted[-20000:]
+        ctx = self.text_emitted
         full = ctx + self.buf
         off = len(ctx)
         spans = literal_spans(full)
@@ -2561,6 +2647,12 @@ class StreamToolParser:
         for start in bare_call_starts(buf, self.at_line_start, self.arg_prefixes):
             if json_object_end(buf, start) < 0:
                 return full - _fence_backoff(buf, start)
+        # A malformed envelope followed by prose may be an example. Don't
+        # release it as ordinary text until we know whether it ends the reply.
+        if self.tools_by_name:
+            broken = _broken_bare_tail(buf, self.text_emitted, self.at_line_start)
+            if broken is not None:
+                return full - broken
         return 0
 
     def feed(self, delta: str) -> List[str]:
@@ -2582,7 +2674,7 @@ class StreamToolParser:
             return []
         # Do not leak a bare JSON call as text before salvaging it at EOF.
         if (self.salvage and not self.text_emitted and not self.calls and not self.in_call
-                and strip_fences(self.buf).lstrip().startswith("{") and len(self.buf) < 20000):
+                and strip_fences(self.buf, callable_only=True).lstrip().startswith("{") and len(self.buf) < 20000):
             return []
 
         while True:
@@ -2592,7 +2684,7 @@ class StreamToolParser:
                     self.call_buf = self.buf
                     break
                 body = self.buf[:c_start]
-                call = parse_call_body(body, self.call_attrs, self.tools_by_name)
+                call = _parse_tagged(body, self.call_attrs, self.tools_by_name, self.diagnostics)
                 if call:
                     self.calls.append(call)
                     self.saw_any_call = True
@@ -2643,16 +2735,23 @@ class StreamToolParser:
             if self.salvage and limit and limit < 200000:
                 found = find_bare_call(self.buf[:limit], self.tools_by_name,
                                        self.at_line_start, self.arg_prefixes,
-                                       context=self.text_emitted[-4000:])
+                                       context=self.text_emitted, final=limit == len(self.buf))
                 if found:
                     start, end, call = found
+                    # A nameless object only means "call" at the end of the
+                    # reply, not merely at the end of a network read. Keep
+                    # ambiguous candidates until more text or finish() decides.
+                    if (limit == len(self.buf) and _bare_call_envelope(
+                            self.buf[start:end], self.tools_by_name, whole=False) is None):
+                        break
                     head = strip_vendor_markup(self.buf[:start])
-                    if _FENCE_OPEN_TAIL_RE.search(self.buf[:start]):
+                    if (_FENCE_OPEN_TAIL_RE.search(self.buf[:start])
+                            and _clean_trailing_fence(head, self.text_emitted) != head):
                         self.drop_fence_close = True
                     # The fence around a bare call is the call's own, not only for
                     # the first call: after an earlier call it leaked as "```json".
                     if self.drop_fence_close or (not self.saw_any_call and not self.calls):
-                        head = _clean_trailing_fence(head)
+                        head = _clean_trailing_fence(head, self.text_emitted)
                     self._emit(out, self._strip_results(head))
                     self.calls.append(call)
                     self.saw_any_call = True
@@ -2669,13 +2768,13 @@ class StreamToolParser:
             if m:
                 head = strip_vendor_markup(self.buf[: m.start()])
                 if self.saw_any_call is False and not self.calls:
-                    head = _clean_trailing_fence(head)
+                    head = _clean_trailing_fence(head, self.text_emitted)
                 self._emit(out, self._strip_results(head))
                 self.at_line_start = True
                 self.call_tag = m.group(1)
                 self.call_attrs = _parse_attrs(m.group(2))
                 if m.group(0).rstrip().endswith("/>"):
-                    call = parse_call_body("", self.call_attrs, self.tools_by_name)
+                    call = _parse_tagged("", self.call_attrs, self.tools_by_name, self.diagnostics)
                     if call:
                         self.calls.append(call)
                         self.saw_any_call = True
@@ -2712,11 +2811,11 @@ class StreamToolParser:
         out: List[str] = []
         if self.in_call:
             body = self.buf
-            call = parse_call_body(body, self.call_attrs, self.tools_by_name)
+            call = _parse_tagged(body, self.call_attrs, self.tools_by_name, self.diagnostics)
             if call:
                 self.calls.append(call)
                 self.saw_any_call = True
-            else:
+            elif not self.diagnostics.malformed:
                 # Never closed and not a call: it was prose mentioning the tag.
                 self._emit(out, self._strip_results(self.call_open_raw + body))
             self.buf = ""
@@ -2731,9 +2830,11 @@ class StreamToolParser:
                 self.buf = cleaned[len(line_ctx):] if cleaned.startswith(line_ctx) else ""
         if self.buf and not self.in_call:
             if self.salvage:
+                tail_info = ParseDiagnostics()
                 visible, salvaged = extract_tool_calls(self.buf, self.tools_by_name, salvage=True,
-                                                       context=self.text_emitted[-4000:])
-                if salvaged:
+                                                       context=self.text_emitted, diagnostics=tail_info)
+                if salvaged or tail_info.malformed:
+                    self.diagnostics.malformed |= tail_info.malformed
                     self.calls.extend(salvaged)
                     self.saw_any_call = True
                     self.buf = ""
@@ -2743,14 +2844,14 @@ class StreamToolParser:
                 self.buf = ""
             tail = self._strip_results(strip_vendor_markup(self.buf))
             if self.calls:
-                tail = _clean_trailing_fence(tail)
+                tail = _clean_trailing_fence(tail, self.text_emitted)
             if tail.strip():
                 self._emit(out, tail)
             self.buf = ""
 
-        if not self.calls and self.salvage:
+        if not self.calls and self.salvage and not self.diagnostics.malformed:
             whole = self.text_emitted.strip()
-            cand = strip_fences(whole)
+            cand = strip_fences(whole, callable_only=True)
             if cand.startswith("{"):
                 _txt, salvaged = extract_tool_calls(whole, self.tools_by_name, salvage=True)
                 if salvaged:
@@ -3063,6 +3164,40 @@ def iter_sse(resp) -> Iterator[Dict[str, Any]]:
                     event_size += len(fields[-1])
 
 
+def _render_native_calls(functions: Iterable[Dict[str, Any]], finish: str) -> str:
+    """Validate a complete native batch before releasing any call to the client."""
+    parts = []
+    for fn in functions:
+        if finish not in ("stop", "tool_calls", "function_call"):
+            raise UpstreamError("upstream did not complete its tool calls", 502)
+        name, args = fn.get("name"), fn.get("arguments")
+        if not isinstance(name, str) or not name.strip():
+            raise UpstreamError("upstream returned a tool call without a name", 502)
+        try:
+            # This is structured protocol data, not prose. Never repair truncation
+            # or turn malformed arguments into an executable no-argument call.
+            if isinstance(args, str):
+                args = json.loads(args)
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be an object")
+            body = json.dumps({"name": name, "arguments": args}, allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise UpstreamError("upstream returned invalid native tool arguments", 502) from exc
+        parts.append("\n" + CALL_OPEN + "\n" + body + "\n" + CALL_CLOSE)
+    return "".join(parts)
+
+
+def _native_functions(calls: Any) -> Iterator[Dict[str, Any]]:
+    if calls is None:
+        return
+    if not isinstance(calls, list):
+        raise UpstreamError("upstream tool_calls must be an array", 502)
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            raise UpstreamError("upstream returned an invalid tool call", 502)
+        yield call["function"]
+
+
 def upstream_stream(cfg: Config, payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
     """Yield {'text':..} / {'reasoning':..} / {'usage':..} / {'finish':..} events."""
     payload = dict(payload)
@@ -3073,16 +3208,32 @@ def upstream_stream(cfg: Config, payload: Dict[str, Any]) -> Iterator[Dict[str, 
     last_usage: Optional[Dict[str, Any]] = None
     native: Dict[int, Dict[str, str]] = {}
 
-    def _flush_native() -> Iterator[Dict[str, Any]]:
-        # Native streamed tool_calls are folded into the emulated text form.
-        for i in sorted(native):
-            nc = native[i]
-            parsed, _ = loads_tolerant(nc["args"] or "{}")
-            yield {"text": "\n" + CALL_OPEN + "\n" + json.dumps(
-                {"name": nc["name"], "arguments": parsed if isinstance(parsed, dict) else {}},
-                ensure_ascii=False,
-            ) + "\n" + CALL_CLOSE}
-        native.clear()
+    def _collect(calls: Any, complete: bool = False) -> None:
+        if calls is None:
+            return
+        if not isinstance(calls, list):
+            raise UpstreamError("upstream tool_calls must be an array", 502)
+        for pos, call in enumerate(calls):
+            if not isinstance(call, dict):
+                raise UpstreamError("upstream returned an invalid tool call", 502)
+            idx = call.get("index", pos if complete or len(calls) == 1 else None)
+            if isinstance(idx, str) and re.fullmatch(r"[0-9]{1,9}", idx):
+                idx = int(idx)
+            if type(idx) is not int or idx < 0:
+                raise UpstreamError("upstream returned an invalid tool call index", 502)
+            slot = native.setdefault(idx, {"name": "", "arguments": ""})
+            fn = call.get("function", {})
+            if not isinstance(fn, dict):
+                raise UpstreamError("upstream returned an invalid tool call", 502)
+            for key in ("name", "arguments"):
+                piece = fn.get(key)
+                if piece is None:
+                    continue
+                if key == "arguments" and isinstance(piece, dict):
+                    piece = json.dumps(piece)
+                if not isinstance(piece, str):
+                    raise UpstreamError("upstream returned invalid tool call data", 502)
+                slot[key] += piece
 
     held = {"text": "", "reasoning": ""}
 
@@ -3133,35 +3284,25 @@ def upstream_stream(cfg: Config, payload: Dict[str, Any]) -> Iterator[Dict[str, 
                     for part in content:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
                             yield from _piece("text", part["text"])
-                for tcd in delta.get("tool_calls") or []:
-                    if not isinstance(tcd, dict):
-                        continue
-                    try:
-                        idx = int(tcd.get("index") or 0)
-                    except (TypeError, ValueError):
-                        idx = 0
-                    slot = native.setdefault(idx, {"name": "", "args": ""})
-                    fn = tcd.get("function") if isinstance(tcd.get("function"), dict) else {}
-                    slot["name"] += safe_str(fn.get("name"))
-                    a = fn.get("arguments")
-                    slot["args"] += a if isinstance(a, str) else (canon_json(a) if a is not None else "")
+                _collect(delta.get("tool_calls"))
             msgobj = ch.get("message")
-            if isinstance(msgobj, dict) and isinstance(msgobj.get("content"), str):
-                yield from _piece("text", msgobj["content"])
+            if isinstance(msgobj, dict):
+                if isinstance(msgobj.get("content"), str):
+                    yield from _piece("text", msgobj["content"])
+                _collect(msgobj.get("tool_calls"), complete=True)
             fr = ch.get("finish_reason")
             if fr:
                 yield from _release()
-                for ev in _flush_native():
-                    yield ev
+                if native:
+                    yield {"text": _render_native_calls((native[i] for i in sorted(native)), fr)}
+                    native.clear()
                 saw_finish = True
                 yield {"finish": fr}
         yield from _release()
-        for ev in _flush_native():
-            yield ev
+        if not saw_finish or native:
+            raise UpstreamError("upstream stream ended before finish_reason", 502)
         if last_usage is not None:
             yield {"usage": last_usage}
-        if not saw_finish:
-            raise UpstreamError("upstream stream ended before finish_reason", 502)
     except (OSError, http.client.HTTPException) as exc:
         raise UpstreamError("upstream stream interrupted: %s" % exc, 502) from exc
     finally:
@@ -3187,20 +3328,9 @@ def extract_completion_text(data: Dict[str, Any]) -> Tuple[str, str, Dict[str, A
     if not isinstance(content, str):
         content = ""
     # Some upstreams still return native tool_calls; fold them into our text form.
-    native = msg.get("tool_calls")
-    if isinstance(native, list) and native:
-        for nc in native:
-            if not isinstance(nc, dict):
-                continue
-            fn = nc.get("function") if isinstance(nc.get("function"), dict) else {}
-            nm = safe_str(fn.get("name"))
-            raw_args = fn.get("arguments")
-            parsed, _ = loads_tolerant(raw_args if isinstance(raw_args, str) else canon_json(raw_args))
-            content += "\n" + CALL_OPEN + "\n" + json.dumps(
-                {"name": nm, "arguments": parsed if isinstance(parsed, dict) else {}},
-                ensure_ascii=False,
-            ) + "\n" + CALL_CLOSE
-    return content, safe_str(ch.get("finish_reason")) or "stop", usage
+    finish = safe_str(ch.get("finish_reason")) or "stop"
+    content += _render_native_calls(_native_functions(msg.get("tool_calls")), finish)
+    return content, finish, usage
 
 
 # ======================================================================================
@@ -3438,7 +3568,7 @@ def openai_to_canon(body: Dict[str, Any], cfg: Config) -> CanonRequest:
         fc = body["function_call"]
         tc = {"type": "function", "function": fc} if isinstance(fc, dict) else fc
     if isinstance(tc, str):
-        choice = tc if tc in ("auto", "none", "required") else "auto"
+        choice = {"any": "required", "required": "required", "none": "none"}.get(tc, "auto")
     elif isinstance(tc, dict):
         if tc.get("type") == "function":
             fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
@@ -3784,7 +3914,9 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
         content, finish_reason, usage = extract_completion_text(data)
         if cfg.log_bodies:
             log_debug("RAW attempt %d: %s" % (attempt, truncate_middle(content, 4000)))
-        text, calls = extract_tool_calls(content, tools_by_name, cfg.salvage_bare_json)
+        diagnostics = ParseDiagnostics()
+        text, calls = extract_tool_calls(content, tools_by_name, cfg.salvage_bare_json,
+                                         diagnostics=diagnostics)
         if not usage:
             usage = {"prompt_tokens": _estimate_input_tokens(payload), "completion_tokens": estimate_tokens(content)}
         for key, value in usage.items():
@@ -3796,7 +3928,7 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
             notes.append("Tool calls are disabled for this turn (choice or conversation budget); ignored %d call(s)." % len(calls))
             calls = []
         valid: List[ToolCall] = []
-        problems: List[str] = []
+        problems = [BOTCHED_CALL_REASON] if allow_tools and diagnostics.malformed else []
         for tc in calls:
             issues = _call_issues(tc, req, tools_by_name)
             if issues:
@@ -3819,7 +3951,8 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
             retry_reasons.append("This turn REQUIRES a valid call to the requested tool. Output only that call, corrected.")
         if wanted_call and not kept and not retry_reasons:
             retry_reasons.append(NO_CALL_REASON)
-        if not kept and not retry_reasons and looks_like_botched_call(text):
+        if allow_tools and not kept and not retry_reasons and looks_like_botched_call(text):
+            wanted_call = True
             retry_reasons.append(BOTCHED_CALL_REASON)
         for reason in retry_reasons:
             if reason not in seen_problems:
@@ -3855,21 +3988,16 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
 def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]:
     """Streaming: yields ('text', str) | ('call', ToolCall) | ('usage', dict) | ('finish', str).
 
-    Loop protection is applied at the moment a call completes, before it reaches the
-    client. A rejected call is re-asked upstream with the rejection reason, within the
-    same client stream, so one bad tool name cannot end the client's whole task; only
-    when the attempts run out does it become explanatory text.
+    Stream ordinary text promptly, but stage calls until the upstream attempt
+    finishes. A later rejection or disconnect must not leave a client with calls
+    from an abandoned attempt. Corrective retries are bounded just as in run_turn.
     """
     st, extra, allow_tools = _prepare(req, cfg)
     tools_by_name = _tools_by_name(req)
     max_attempts = 3 if cfg.loop_retry else 1
 
-    emitted_calls: List[ToolCall] = []
-    seen_this_turn: Dict[str, int] = {}
     usage_total: Dict[str, Any] = {}
     usage_reported = False
-    finish_reason = "stop"
-    any_text = False
     raw_len = 0
     corrective: List[str] = []
     final_issues: List[str] = []
@@ -3877,80 +4005,71 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
     loop_stopped = False
     payload: Dict[str, Any] = {}
 
+    requires_call = allow_tools and req.tool_choice not in ("auto", "none")
     resend_skip = ""
     for attempt in range(1, max_attempts + 1):
         last_attempt = attempt >= max_attempts
         payload = build_upstream_payload(req, cfg, extra + corrective, allow_tools)
         parser = StreamToolParser(tools_by_name, cfg.salvage_bare_json)
+        pending_calls: List[ToolCall] = []
+        seen_this_turn = set()
+        held: List[str] = []
+        finish_reason = "stop"
+        any_text = False
         rejected: List[str] = []
         attempt_raw = 0
         attempt_usage = False
         attempt_text = ""
         skip = resend_skip
 
-        def _dedupe(piece: str) -> str:
-            # A retry usually restates the preamble the client has already seen.
-            nonlocal skip
+        def forward(piece: str) -> str:
+            nonlocal any_text, attempt_text, skip
+            attempt_text += piece
+            any_text = any_text or bool(piece.strip())
             if not skip:
                 return piece
-            n, m = 0, min(len(piece), len(skip))
-            while n < m and piece[n] == skip[n]:
-                n += 1
-            if n == len(piece):
-                skip = skip[n:]
+            # On a retry suppress an exact repeat of an already shown preamble,
+            # not the common first letters of a different sentence.
+            if skip.startswith(attempt_text):
                 return ""
+            if attempt_text.startswith(skip):
+                piece = attempt_text[len(skip):]
+            else:
+                piece = ("" if skip.endswith("\n") else "\n") + attempt_text
             skip = ""
-            return piece[n:]
+            return piece
 
-        def consider(tc: ToolCall) -> Iterator[Tuple[str, Any]]:
+        def consider(tc: ToolCall) -> None:
             nonlocal wanted_call, loop_stopped
-            fp = tc.fp()
             if not allow_tools:
                 if not last_attempt:
                     rejected.append(TOOLS_DISABLED_REASON)
-                    return
-                yield (
-                    "text",
-                    "\n\n[tool guard] Tool calls are disabled for this turn (choice or conversation budget).",
-                )
+                else:
+                    held.append("\n\n[tool guard] Tool calls are disabled for this turn "
+                                "(choice or conversation budget).")
                 return
             issues = _call_issues(tc, req, tools_by_name)
             if issues:
                 wanted_call = True
-                if (last_attempt and req.tool_choice not in ("auto", "none", "required")
-                        and tc.name != req.tool_choice):
-                    raise UpstreamError("model did not call the requested tool `%s`" % req.tool_choice, 502)
-                if last_attempt:
-                    # Out of attempts. Say nothing: explaining the rejection here
-                    # would make the proxy's diagnostic the assistant's answer, and
-                    # the client would treat that as a finished task.
-                    final_issues.extend(issues)
-                else:
-                    rejected.extend(issues)
+                (final_issues if last_attempt else rejected).extend(issues)
                 return
-            if seen_this_turn.get(fp, 0) >= 1:
+            fp = tc.fp()
+            if fp in seen_this_turn:
                 return
             if st.counts.get(fp, 0) >= cfg.max_repeat:
                 if not last_attempt:
-                    # Not `wanted_call`: here a prose answer is exactly what the
-                    # model is being asked for instead of the pointless repeat.
+                    # The next attempt may answer in prose instead of repeating.
                     rejected.append(_repeat_reason(tc.name, st.counts.get(fp, 0)))
                     return
                 loop_stopped = True
-                yield (
-                    "text",
-                    "\n\n[loop guard] Skipping a repeated `%s` call - identical arguments "
-                    "were already used %d times." % (tc.name, st.counts.get(fp, 0)),
-                )
+                held.append("\n\n[loop guard] Skipping a repeated `%s` call - identical arguments "
+                            "were already used %d times." % (tc.name, st.counts.get(fp, 0)))
                 return
-            if len(emitted_calls) >= _call_limit(req, cfg):
-                return
-            seen_this_turn[fp] = 1
-            emitted_calls.append(tc)
-            yield ("call", tc)
+            if len(pending_calls) < _call_limit(req, cfg):
+                seen_this_turn.add(fp)
+                pending_calls.append(tc)
 
         stream = upstream_stream(cfg, payload)
-        held: List[Tuple[str, Any]] = []
         seen_raw: List[str] = []
         try:
             for event in stream:
@@ -3975,36 +4094,28 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
                     seen_raw.append(chunk)
                 before = len(parser.calls)
                 pieces = parser.feed(chunk)
-                for piece in pieces:
-                    if piece:
-                        held.append(("text", piece))
+                held.extend(pieces)
                 for tc in parser.calls[before:]:
-                    for out in consider(tc):
-                        held.append(out)
+                    consider(tc)
                 if rejected:
-                    # Text produced next to a call that is about to be re-asked is
-                    # dropped with it, so a retry cannot duplicate the preamble.
                     break  # stop paying for output that cannot be used
-                for out in held:
-                    if out[0] == "text":
-                        attempt_text += out[1]
-                        piece = _dedupe(out[1])
-                        if not piece:
-                            continue
-                        any_text = any_text or bool(piece.strip())
-                        out = ("text", piece)
-                    yield out
-                held = []
+                # Forced choices and correction attempts can't succeed with prose
+                # alone. Whitespace isn't enough to start a successful stream either.
+                if (requires_call or wanted_call or pending_calls or parser.diagnostics.malformed
+                        or (not any_text and not any(piece.strip() for piece in pieces))):
+                    continue
+                for piece in held:
+                    visible = forward(piece)
+                    if visible:
+                        yield ("text", visible)
+                held.clear()
 
             if not rejected:
                 before = len(parser.calls)
                 tail_pieces, _all_calls = parser.finish()
-                for piece in tail_pieces:
-                    if piece:
-                        held.append(("text", piece))
+                held.extend(tail_pieces)
                 for tc in parser.calls[before:]:
-                    for out in consider(tc):
-                        held.append(out)
+                    consider(tc)
         finally:
             close = getattr(stream, "close", None)
             if callable(close):
@@ -4013,54 +4124,54 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
                 log_debug("RAW attempt %d: %s"
                           % (attempt, truncate_middle("".join(seen_raw), 4000)))
 
-        held_text = "".join(v for k, v in held if k == "text")
-        requires_call = allow_tools and req.tool_choice not in ("auto", "none")
-        if not rejected and requires_call and not emitted_calls and not last_attempt:
+        held_text = "".join(held)
+        if allow_tools and parser.diagnostics.malformed:
+            wanted_call = True
+            (final_issues if last_attempt else rejected).append(BOTCHED_CALL_REASON)
+        if not rejected and requires_call and not pending_calls:
+            if last_attempt:
+                raise UpstreamError("model failed to satisfy tool_choice=%s" % req.tool_choice, 502)
             rejected.append(
                 "This turn REQUIRES a valid call to the requested tool. "
                 "Output only that call, corrected."
             )
-        if not rejected and not emitted_calls and not last_attempt:
+        if (allow_tools and not rejected and not pending_calls and not loop_stopped
+                and not parser.diagnostics.malformed and looks_like_botched_call(attempt_text + held_text)):
+            wanted_call = True
+            if last_attempt:
+                final_issues.append(BOTCHED_CALL_REASON)
+            else:
+                rejected.append(BOTCHED_CALL_REASON)
+        if not rejected and not pending_calls and not last_attempt:
             if wanted_call:
                 rejected.append(NO_CALL_REASON)
             elif not any_text and not held_text.strip():
                 rejected.append(EMPTY_REPLY_REASON)
-            elif looks_like_botched_call(attempt_text + held_text):
-                rejected.append(BOTCHED_CALL_REASON)
-        if not attempt_usage and (rejected or emitted_calls or held or attempt_raw):
+        if not attempt_usage and (rejected or pending_calls or held or attempt_raw):
             usage_total["prompt_tokens"] = usage_total.get("prompt_tokens", 0) + _estimate_input_tokens(payload)
             usage_total["completion_tokens"] = usage_total.get("completion_tokens", 0) + estimate_tokens("x" * attempt_raw)
             usage_reported = True
-        if rejected and not emitted_calls:
+        if rejected:
             # Abandoning the stream early saves output tokens, but the tokens already
             # produced were still billed, so estimate them instead of losing them.
             log_warn("retrying rejected streamed tool output: %s" % rejected[0][:160])
             corrective = [_corrective_note(rejected, req)]
             # The client already saw this attempt's text; don't stream it twice.
-            resend_skip = attempt_text
-            held = []
+            resend_skip = attempt_text or resend_skip
             continue
-        for out in held:
-            if out[0] == "text":
-                attempt_text += out[1]
-                piece = _dedupe(out[1])
-                if not piece:
-                    continue
-                any_text = any_text or bool(piece.strip())
-                out = ("text", piece)
-            yield out
-        held = []
-        break
 
-    if allow_tools and req.tool_choice not in ("auto", "none") and not emitted_calls:
-        raise UpstreamError("model failed to satisfy tool_choice=%s" % req.tool_choice, 502)
-    if not emitted_calls and not loop_stopped and (not any_text or wanted_call):
-        # Ending the turn here would hand the client a successful-looking answer that
-        # is really a proxy diagnostic, and the client would stop working. A 5xx is
-        # honest and is what the client retries, so the task survives a bad sample.
-        raise UpstreamError(
-            ("upstream produced no usable reply after %d attempt(s): " % max_attempts)
-            + (" ".join(final_issues) if final_issues else "empty completion"), 529)
+        if not pending_calls and not loop_stopped and (wanted_call or not (any_text or held_text.strip())):
+            # A proxy diagnostic delivered as an answer ends the client's task.
+            raise UpstreamError(
+                ("upstream produced no usable reply after %d attempt(s): " % attempt)
+                + (" ".join(final_issues) if final_issues else "empty completion"), 529)
+        for piece in held:
+            visible = forward(piece)
+            if visible:
+                yield ("text", visible)
+        for tc in pending_calls:
+            yield ("call", tc)
+        break
 
     if not usage_reported:
         usage_total = {
@@ -4071,7 +4182,7 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
     yield (
         "finish",
         "tool_calls"
-        if emitted_calls
+        if pending_calls
         else ("length" if finish_reason in ("length", "max_tokens") else "stop"),
     )
 

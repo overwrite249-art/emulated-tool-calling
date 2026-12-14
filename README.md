@@ -153,6 +153,13 @@ pseudo-JSON, trailing commas, Python literals, and missing structural closing ta
 DeepSeek's fullwidth `｜｜DSML｜｜` markup is recognized at syntax boundaries without
 normalizing literal argument content.
 
+A tag that names a tool keeps that tool even when the argument schema contains
+`name` or `input`. Nameless argument objects are held until the end of the
+reply; splitting a JSON example across network reads cannot turn it into a call.
+Native OpenAI tool calls returned unexpectedly by an upstream are reassembled by
+index and validated as a batch. Invalid or incomplete native arguments produce a
+502 instead of silently becoming an empty argument object.
+
 **`EMU_USE_STOP` now defaults to `false`.** A literal `</tool_call>` stop sequence can cut
 file content mid-string. Opt in with `EMU_USE_STOP=true` only when that trade-off is
 acceptable; the missing close-tag recovery remains available.
@@ -175,8 +182,11 @@ closest match and shows a correct call for the tool that failed.
 Invalid calls stay blocked. What a client receives when every attempt fails is a **retryable
 5xx**, not an assistant message: a coding agent treats any successful message as the
 finished answer, so a proxy diagnostic delivered that way ends the task with the work
-undone. Streaming turns hold their first event until the turn is known to be usable, so an
-unusable turn fails before a single byte is written and the client simply asks again.
+undone. Streamed calls are released only after the upstream attempt finishes, so a
+disconnect or corrective retry cannot send the client a provisional call. A forced
+tool choice also holds the preamble until validated. Ordinary prose still streams
+immediately; if the stream has already started, later failures are reported as
+in-band errors rather than a successful finish.
 Deliberate policy outcomes - `tool_choice=none`, the repeat limit - are still explained in
 text, because there the client asked for prose. An unsatisfied required/named tool choice
 returns a protocol error.
@@ -227,7 +237,7 @@ must include the rebuilt file (`python3 build_single_file.py`); CI fails them wh
 python3 emutools.py                       # dependency-free deployment, no build step
 python3 emutools.py --selftest            # 206 built-in checks, standalone
 
-python3 -m unittest discover -s tests -v  # 122 regressions, including real sockets
+python3 -m unittest discover -s tests -v  # offline regressions, including real sockets
 python3 -m emutools --selftest            # the same 206 checks from the package
 python3 build_single_file.py              # only needed to refresh it locally
 python3 build_single_file.py --check      # what CI uses to catch a stale file
@@ -300,7 +310,8 @@ limits, including the small VPS's inability to start OpenCode under memory press
 - Token counting is approximate when the upstream does not report usage.
 - Raw XML argument form cannot unambiguously represent its own argument-closing delimiter;
   JSON is preferable for arbitrary source code.
-- No Responses API, native upstream tool-call streaming, or authenticated public serving.
+- No Responses API or authenticated public serving. Native upstream calls are buffered,
+  not passed through token by token.
 
 ## License
 

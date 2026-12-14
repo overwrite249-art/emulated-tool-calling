@@ -310,6 +310,40 @@ def iter_sse(resp) -> Iterator[Dict[str, Any]]:
                     event_size += len(fields[-1])
 
 
+def _render_native_calls(functions: Iterable[Dict[str, Any]], finish: str) -> str:
+    """Validate a complete native batch before releasing any call to the client."""
+    parts = []
+    for fn in functions:
+        if finish not in ("stop", "tool_calls", "function_call"):
+            raise UpstreamError("upstream did not complete its tool calls", 502)
+        name, args = fn.get("name"), fn.get("arguments")
+        if not isinstance(name, str) or not name.strip():
+            raise UpstreamError("upstream returned a tool call without a name", 502)
+        try:
+            # This is structured protocol data, not prose. Never repair truncation
+            # or turn malformed arguments into an executable no-argument call.
+            if isinstance(args, str):
+                args = json.loads(args)
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be an object")
+            body = json.dumps({"name": name, "arguments": args}, allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise UpstreamError("upstream returned invalid native tool arguments", 502) from exc
+        parts.append("\n" + CALL_OPEN + "\n" + body + "\n" + CALL_CLOSE)
+    return "".join(parts)
+
+
+def _native_functions(calls: Any) -> Iterator[Dict[str, Any]]:
+    if calls is None:
+        return
+    if not isinstance(calls, list):
+        raise UpstreamError("upstream tool_calls must be an array", 502)
+    for call in calls:
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            raise UpstreamError("upstream returned an invalid tool call", 502)
+        yield call["function"]
+
+
 def upstream_stream(cfg: Config, payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
     """Yield {'text':..} / {'reasoning':..} / {'usage':..} / {'finish':..} events."""
     payload = dict(payload)
@@ -320,16 +354,32 @@ def upstream_stream(cfg: Config, payload: Dict[str, Any]) -> Iterator[Dict[str, 
     last_usage: Optional[Dict[str, Any]] = None
     native: Dict[int, Dict[str, str]] = {}
 
-    def _flush_native() -> Iterator[Dict[str, Any]]:
-        # Native streamed tool_calls are folded into the emulated text form.
-        for i in sorted(native):
-            nc = native[i]
-            parsed, _ = loads_tolerant(nc["args"] or "{}")
-            yield {"text": "\n" + CALL_OPEN + "\n" + json.dumps(
-                {"name": nc["name"], "arguments": parsed if isinstance(parsed, dict) else {}},
-                ensure_ascii=False,
-            ) + "\n" + CALL_CLOSE}
-        native.clear()
+    def _collect(calls: Any, complete: bool = False) -> None:
+        if calls is None:
+            return
+        if not isinstance(calls, list):
+            raise UpstreamError("upstream tool_calls must be an array", 502)
+        for pos, call in enumerate(calls):
+            if not isinstance(call, dict):
+                raise UpstreamError("upstream returned an invalid tool call", 502)
+            idx = call.get("index", pos if complete or len(calls) == 1 else None)
+            if isinstance(idx, str) and re.fullmatch(r"[0-9]{1,9}", idx):
+                idx = int(idx)
+            if type(idx) is not int or idx < 0:
+                raise UpstreamError("upstream returned an invalid tool call index", 502)
+            slot = native.setdefault(idx, {"name": "", "arguments": ""})
+            fn = call.get("function", {})
+            if not isinstance(fn, dict):
+                raise UpstreamError("upstream returned an invalid tool call", 502)
+            for key in ("name", "arguments"):
+                piece = fn.get(key)
+                if piece is None:
+                    continue
+                if key == "arguments" and isinstance(piece, dict):
+                    piece = json.dumps(piece)
+                if not isinstance(piece, str):
+                    raise UpstreamError("upstream returned invalid tool call data", 502)
+                slot[key] += piece
 
     held = {"text": "", "reasoning": ""}
 
@@ -380,35 +430,25 @@ def upstream_stream(cfg: Config, payload: Dict[str, Any]) -> Iterator[Dict[str, 
                     for part in content:
                         if isinstance(part, dict) and isinstance(part.get("text"), str):
                             yield from _piece("text", part["text"])
-                for tcd in delta.get("tool_calls") or []:
-                    if not isinstance(tcd, dict):
-                        continue
-                    try:
-                        idx = int(tcd.get("index") or 0)
-                    except (TypeError, ValueError):
-                        idx = 0
-                    slot = native.setdefault(idx, {"name": "", "args": ""})
-                    fn = tcd.get("function") if isinstance(tcd.get("function"), dict) else {}
-                    slot["name"] += safe_str(fn.get("name"))
-                    a = fn.get("arguments")
-                    slot["args"] += a if isinstance(a, str) else (canon_json(a) if a is not None else "")
+                _collect(delta.get("tool_calls"))
             msgobj = ch.get("message")
-            if isinstance(msgobj, dict) and isinstance(msgobj.get("content"), str):
-                yield from _piece("text", msgobj["content"])
+            if isinstance(msgobj, dict):
+                if isinstance(msgobj.get("content"), str):
+                    yield from _piece("text", msgobj["content"])
+                _collect(msgobj.get("tool_calls"), complete=True)
             fr = ch.get("finish_reason")
             if fr:
                 yield from _release()
-                for ev in _flush_native():
-                    yield ev
+                if native:
+                    yield {"text": _render_native_calls((native[i] for i in sorted(native)), fr)}
+                    native.clear()
                 saw_finish = True
                 yield {"finish": fr}
         yield from _release()
-        for ev in _flush_native():
-            yield ev
+        if not saw_finish or native:
+            raise UpstreamError("upstream stream ended before finish_reason", 502)
         if last_usage is not None:
             yield {"usage": last_usage}
-        if not saw_finish:
-            raise UpstreamError("upstream stream ended before finish_reason", 502)
     except (OSError, http.client.HTTPException) as exc:
         raise UpstreamError("upstream stream interrupted: %s" % exc, 502) from exc
     finally:
@@ -434,20 +474,9 @@ def extract_completion_text(data: Dict[str, Any]) -> Tuple[str, str, Dict[str, A
     if not isinstance(content, str):
         content = ""
     # Some upstreams still return native tool_calls; fold them into our text form.
-    native = msg.get("tool_calls")
-    if isinstance(native, list) and native:
-        for nc in native:
-            if not isinstance(nc, dict):
-                continue
-            fn = nc.get("function") if isinstance(nc.get("function"), dict) else {}
-            nm = safe_str(fn.get("name"))
-            raw_args = fn.get("arguments")
-            parsed, _ = loads_tolerant(raw_args if isinstance(raw_args, str) else canon_json(raw_args))
-            content += "\n" + CALL_OPEN + "\n" + json.dumps(
-                {"name": nm, "arguments": parsed if isinstance(parsed, dict) else {}},
-                ensure_ascii=False,
-            ) + "\n" + CALL_CLOSE
-    return content, safe_str(ch.get("finish_reason")) or "stop", usage
+    finish = safe_str(ch.get("finish_reason")) or "stop"
+    content += _render_native_calls(_native_functions(msg.get("tool_calls")), finish)
+    return content, finish, usage
 
 
 # ======================================================================================
@@ -685,7 +714,7 @@ def openai_to_canon(body: Dict[str, Any], cfg: Config) -> CanonRequest:
         fc = body["function_call"]
         tc = {"type": "function", "function": fc} if isinstance(fc, dict) else fc
     if isinstance(tc, str):
-        choice = tc if tc in ("auto", "none", "required") else "auto"
+        choice = {"any": "required", "required": "required", "none": "none"}.get(tc, "auto")
     elif isinstance(tc, dict):
         if tc.get("type") == "function":
             fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}

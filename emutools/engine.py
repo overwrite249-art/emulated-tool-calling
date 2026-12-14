@@ -195,7 +195,9 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
         content, finish_reason, usage = extract_completion_text(data)
         if cfg.log_bodies:
             log_debug("RAW attempt %d: %s" % (attempt, truncate_middle(content, 4000)))
-        text, calls = extract_tool_calls(content, tools_by_name, cfg.salvage_bare_json)
+        diagnostics = ParseDiagnostics()
+        text, calls = extract_tool_calls(content, tools_by_name, cfg.salvage_bare_json,
+                                         diagnostics=diagnostics)
         if not usage:
             usage = {"prompt_tokens": _estimate_input_tokens(payload), "completion_tokens": estimate_tokens(content)}
         for key, value in usage.items():
@@ -207,7 +209,7 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
             notes.append("Tool calls are disabled for this turn (choice or conversation budget); ignored %d call(s)." % len(calls))
             calls = []
         valid: List[ToolCall] = []
-        problems: List[str] = []
+        problems = [BOTCHED_CALL_REASON] if allow_tools and diagnostics.malformed else []
         for tc in calls:
             issues = _call_issues(tc, req, tools_by_name)
             if issues:
@@ -230,7 +232,8 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
             retry_reasons.append("This turn REQUIRES a valid call to the requested tool. Output only that call, corrected.")
         if wanted_call and not kept and not retry_reasons:
             retry_reasons.append(NO_CALL_REASON)
-        if not kept and not retry_reasons and looks_like_botched_call(text):
+        if allow_tools and not kept and not retry_reasons and looks_like_botched_call(text):
+            wanted_call = True
             retry_reasons.append(BOTCHED_CALL_REASON)
         for reason in retry_reasons:
             if reason not in seen_problems:
@@ -266,21 +269,16 @@ def run_turn(req: CanonRequest, cfg: Config) -> TurnResult:
 def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]:
     """Streaming: yields ('text', str) | ('call', ToolCall) | ('usage', dict) | ('finish', str).
 
-    Loop protection is applied at the moment a call completes, before it reaches the
-    client. A rejected call is re-asked upstream with the rejection reason, within the
-    same client stream, so one bad tool name cannot end the client's whole task; only
-    when the attempts run out does it become explanatory text.
+    Stream ordinary text promptly, but stage calls until the upstream attempt
+    finishes. A later rejection or disconnect must not leave a client with calls
+    from an abandoned attempt. Corrective retries are bounded just as in run_turn.
     """
     st, extra, allow_tools = _prepare(req, cfg)
     tools_by_name = _tools_by_name(req)
     max_attempts = 3 if cfg.loop_retry else 1
 
-    emitted_calls: List[ToolCall] = []
-    seen_this_turn: Dict[str, int] = {}
     usage_total: Dict[str, Any] = {}
     usage_reported = False
-    finish_reason = "stop"
-    any_text = False
     raw_len = 0
     corrective: List[str] = []
     final_issues: List[str] = []
@@ -288,80 +286,71 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
     loop_stopped = False
     payload: Dict[str, Any] = {}
 
+    requires_call = allow_tools and req.tool_choice not in ("auto", "none")
     resend_skip = ""
     for attempt in range(1, max_attempts + 1):
         last_attempt = attempt >= max_attempts
         payload = build_upstream_payload(req, cfg, extra + corrective, allow_tools)
         parser = StreamToolParser(tools_by_name, cfg.salvage_bare_json)
+        pending_calls: List[ToolCall] = []
+        seen_this_turn = set()
+        held: List[str] = []
+        finish_reason = "stop"
+        any_text = False
         rejected: List[str] = []
         attempt_raw = 0
         attempt_usage = False
         attempt_text = ""
         skip = resend_skip
 
-        def _dedupe(piece: str) -> str:
-            # A retry usually restates the preamble the client has already seen.
-            nonlocal skip
+        def forward(piece: str) -> str:
+            nonlocal any_text, attempt_text, skip
+            attempt_text += piece
+            any_text = any_text or bool(piece.strip())
             if not skip:
                 return piece
-            n, m = 0, min(len(piece), len(skip))
-            while n < m and piece[n] == skip[n]:
-                n += 1
-            if n == len(piece):
-                skip = skip[n:]
+            # On a retry suppress an exact repeat of an already shown preamble,
+            # not the common first letters of a different sentence.
+            if skip.startswith(attempt_text):
                 return ""
+            if attempt_text.startswith(skip):
+                piece = attempt_text[len(skip):]
+            else:
+                piece = ("" if skip.endswith("\n") else "\n") + attempt_text
             skip = ""
-            return piece[n:]
+            return piece
 
-        def consider(tc: ToolCall) -> Iterator[Tuple[str, Any]]:
+        def consider(tc: ToolCall) -> None:
             nonlocal wanted_call, loop_stopped
-            fp = tc.fp()
             if not allow_tools:
                 if not last_attempt:
                     rejected.append(TOOLS_DISABLED_REASON)
-                    return
-                yield (
-                    "text",
-                    "\n\n[tool guard] Tool calls are disabled for this turn (choice or conversation budget).",
-                )
+                else:
+                    held.append("\n\n[tool guard] Tool calls are disabled for this turn "
+                                "(choice or conversation budget).")
                 return
             issues = _call_issues(tc, req, tools_by_name)
             if issues:
                 wanted_call = True
-                if (last_attempt and req.tool_choice not in ("auto", "none", "required")
-                        and tc.name != req.tool_choice):
-                    raise UpstreamError("model did not call the requested tool `%s`" % req.tool_choice, 502)
-                if last_attempt:
-                    # Out of attempts. Say nothing: explaining the rejection here
-                    # would make the proxy's diagnostic the assistant's answer, and
-                    # the client would treat that as a finished task.
-                    final_issues.extend(issues)
-                else:
-                    rejected.extend(issues)
+                (final_issues if last_attempt else rejected).extend(issues)
                 return
-            if seen_this_turn.get(fp, 0) >= 1:
+            fp = tc.fp()
+            if fp in seen_this_turn:
                 return
             if st.counts.get(fp, 0) >= cfg.max_repeat:
                 if not last_attempt:
-                    # Not `wanted_call`: here a prose answer is exactly what the
-                    # model is being asked for instead of the pointless repeat.
+                    # The next attempt may answer in prose instead of repeating.
                     rejected.append(_repeat_reason(tc.name, st.counts.get(fp, 0)))
                     return
                 loop_stopped = True
-                yield (
-                    "text",
-                    "\n\n[loop guard] Skipping a repeated `%s` call - identical arguments "
-                    "were already used %d times." % (tc.name, st.counts.get(fp, 0)),
-                )
+                held.append("\n\n[loop guard] Skipping a repeated `%s` call - identical arguments "
+                            "were already used %d times." % (tc.name, st.counts.get(fp, 0)))
                 return
-            if len(emitted_calls) >= _call_limit(req, cfg):
-                return
-            seen_this_turn[fp] = 1
-            emitted_calls.append(tc)
-            yield ("call", tc)
+            if len(pending_calls) < _call_limit(req, cfg):
+                seen_this_turn.add(fp)
+                pending_calls.append(tc)
 
         stream = upstream_stream(cfg, payload)
-        held: List[Tuple[str, Any]] = []
         seen_raw: List[str] = []
         try:
             for event in stream:
@@ -386,36 +375,28 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
                     seen_raw.append(chunk)
                 before = len(parser.calls)
                 pieces = parser.feed(chunk)
-                for piece in pieces:
-                    if piece:
-                        held.append(("text", piece))
+                held.extend(pieces)
                 for tc in parser.calls[before:]:
-                    for out in consider(tc):
-                        held.append(out)
+                    consider(tc)
                 if rejected:
-                    # Text produced next to a call that is about to be re-asked is
-                    # dropped with it, so a retry cannot duplicate the preamble.
                     break  # stop paying for output that cannot be used
-                for out in held:
-                    if out[0] == "text":
-                        attempt_text += out[1]
-                        piece = _dedupe(out[1])
-                        if not piece:
-                            continue
-                        any_text = any_text or bool(piece.strip())
-                        out = ("text", piece)
-                    yield out
-                held = []
+                # Forced choices and correction attempts can't succeed with prose
+                # alone. Whitespace isn't enough to start a successful stream either.
+                if (requires_call or wanted_call or pending_calls or parser.diagnostics.malformed
+                        or (not any_text and not any(piece.strip() for piece in pieces))):
+                    continue
+                for piece in held:
+                    visible = forward(piece)
+                    if visible:
+                        yield ("text", visible)
+                held.clear()
 
             if not rejected:
                 before = len(parser.calls)
                 tail_pieces, _all_calls = parser.finish()
-                for piece in tail_pieces:
-                    if piece:
-                        held.append(("text", piece))
+                held.extend(tail_pieces)
                 for tc in parser.calls[before:]:
-                    for out in consider(tc):
-                        held.append(out)
+                    consider(tc)
         finally:
             close = getattr(stream, "close", None)
             if callable(close):
@@ -424,54 +405,54 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
                 log_debug("RAW attempt %d: %s"
                           % (attempt, truncate_middle("".join(seen_raw), 4000)))
 
-        held_text = "".join(v for k, v in held if k == "text")
-        requires_call = allow_tools and req.tool_choice not in ("auto", "none")
-        if not rejected and requires_call and not emitted_calls and not last_attempt:
+        held_text = "".join(held)
+        if allow_tools and parser.diagnostics.malformed:
+            wanted_call = True
+            (final_issues if last_attempt else rejected).append(BOTCHED_CALL_REASON)
+        if not rejected and requires_call and not pending_calls:
+            if last_attempt:
+                raise UpstreamError("model failed to satisfy tool_choice=%s" % req.tool_choice, 502)
             rejected.append(
                 "This turn REQUIRES a valid call to the requested tool. "
                 "Output only that call, corrected."
             )
-        if not rejected and not emitted_calls and not last_attempt:
+        if (allow_tools and not rejected and not pending_calls and not loop_stopped
+                and not parser.diagnostics.malformed and looks_like_botched_call(attempt_text + held_text)):
+            wanted_call = True
+            if last_attempt:
+                final_issues.append(BOTCHED_CALL_REASON)
+            else:
+                rejected.append(BOTCHED_CALL_REASON)
+        if not rejected and not pending_calls and not last_attempt:
             if wanted_call:
                 rejected.append(NO_CALL_REASON)
             elif not any_text and not held_text.strip():
                 rejected.append(EMPTY_REPLY_REASON)
-            elif looks_like_botched_call(attempt_text + held_text):
-                rejected.append(BOTCHED_CALL_REASON)
-        if not attempt_usage and (rejected or emitted_calls or held or attempt_raw):
+        if not attempt_usage and (rejected or pending_calls or held or attempt_raw):
             usage_total["prompt_tokens"] = usage_total.get("prompt_tokens", 0) + _estimate_input_tokens(payload)
             usage_total["completion_tokens"] = usage_total.get("completion_tokens", 0) + estimate_tokens("x" * attempt_raw)
             usage_reported = True
-        if rejected and not emitted_calls:
+        if rejected:
             # Abandoning the stream early saves output tokens, but the tokens already
             # produced were still billed, so estimate them instead of losing them.
             log_warn("retrying rejected streamed tool output: %s" % rejected[0][:160])
             corrective = [_corrective_note(rejected, req)]
             # The client already saw this attempt's text; don't stream it twice.
-            resend_skip = attempt_text
-            held = []
+            resend_skip = attempt_text or resend_skip
             continue
-        for out in held:
-            if out[0] == "text":
-                attempt_text += out[1]
-                piece = _dedupe(out[1])
-                if not piece:
-                    continue
-                any_text = any_text or bool(piece.strip())
-                out = ("text", piece)
-            yield out
-        held = []
-        break
 
-    if allow_tools and req.tool_choice not in ("auto", "none") and not emitted_calls:
-        raise UpstreamError("model failed to satisfy tool_choice=%s" % req.tool_choice, 502)
-    if not emitted_calls and not loop_stopped and (not any_text or wanted_call):
-        # Ending the turn here would hand the client a successful-looking answer that
-        # is really a proxy diagnostic, and the client would stop working. A 5xx is
-        # honest and is what the client retries, so the task survives a bad sample.
-        raise UpstreamError(
-            ("upstream produced no usable reply after %d attempt(s): " % max_attempts)
-            + (" ".join(final_issues) if final_issues else "empty completion"), 529)
+        if not pending_calls and not loop_stopped and (wanted_call or not (any_text or held_text.strip())):
+            # A proxy diagnostic delivered as an answer ends the client's task.
+            raise UpstreamError(
+                ("upstream produced no usable reply after %d attempt(s): " % attempt)
+                + (" ".join(final_issues) if final_issues else "empty completion"), 529)
+        for piece in held:
+            visible = forward(piece)
+            if visible:
+                yield ("text", visible)
+        for tc in pending_calls:
+            yield ("call", tc)
+        break
 
     if not usage_reported:
         usage_total = {
@@ -482,7 +463,7 @@ def run_turn_stream(req: CanonRequest, cfg: Config) -> Iterator[Tuple[str, Any]]
     yield (
         "finish",
         "tool_calls"
-        if emitted_calls
+        if pending_calls
         else ("length" if finish_reason in ("length", "max_tokens") else "stop"),
     )
 
